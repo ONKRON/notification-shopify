@@ -16,6 +16,7 @@ const { createHealthReport } = require("./services/health");
 const { maskEmail } = require("./utils/privacy");
 const { encodeSubject } = require("./utils/emailHeaders");
 const { managerAuth } = require("./middleware/managerAuth");
+const { datasheetGallery } = require("./routes/datasheetGallery");
 const {
   clearProductCatalogCache,
   getManagerDashboardData,
@@ -142,6 +143,8 @@ async function testGmailConnection() {
 // middleware for json
 app.use(express.json());
 app.use(cors());
+
+app.get("/api/datasheet/gallery", datasheetGallery);
 
 app.get("/health", async (req, res) => {
   const report = await createHealthReport(sequelize, oAuth2Client, { CronRun });

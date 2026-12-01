@@ -1,4 +1,5 @@
 const request = require("supertest");
+const axios = require("axios");
 const { Op } = require("sequelize");
 
 const mockFindOne = jest.fn();
@@ -91,6 +92,104 @@ beforeEach(() => {
   process.env.SHOPIFY_TR_STORE = "tr-store.myshopify.com";
   process.env.MANAGER_AUTH_USER = "manager";
   process.env.MANAGER_AUTH_PASSWORD = "hunter2";
+});
+
+describe("GET /api/datasheet/gallery", () => {
+  const serviceKey = "test-datasheet-key";
+  const requestGallery = (sku) => request(app).get("/api/datasheet/gallery").query({ shop: "uk", sku });
+  const authorize = (req) => req.set("X-Datasheet-Service-Key", serviceKey);
+  const page = (nodes, endCursor = null) => ({
+    nodes,
+    pageInfo: { hasNextPage: endCursor !== null, endCursor },
+  });
+  const variant = (sku, id = "gid://shopify/Product/1") => ({ sku, product: { id } });
+  const image = (name) => ({ image: { url: `https://cdn.shopify.com/${name}` } });
+  const graphql = (data) => ({ status: 200, data: { data } });
+  let post;
+  let previousEnv;
+
+  beforeEach(() => {
+    previousEnv = process.env;
+    process.env = {
+      ...process.env,
+      DATASHEET_SERVICE_KEY: serviceKey,
+      SHOPIFY_STORE: "uk-test.myshopify.com",
+      SHOPIFY_ACCESS_TOKEN: "test-shopify-token",
+      SHOPIFY_API_VERSION: "2025-10",
+    };
+    post = jest.spyOn(axios, "post").mockRejectedValue(new Error("Unexpected Shopify request"));
+  });
+
+  afterEach(() => {
+    post.mockRestore();
+    process.env = previousEnv;
+  });
+
+  test("requires a configured service key and checks it before querying Shopify", async () => {
+    expect((await requestGallery("TS2080-B")).status).toBe(401);
+    expect((await requestGallery("TS2080-B").set("X-Datasheet-Service-Key", "wrong")).status).toBe(401);
+    expect((await authorize(requestGallery(["TS2080-B", "other"]))).status).toBe(400);
+
+    delete process.env.DATASHEET_SERVICE_KEY;
+    expect((await authorize(requestGallery("TS2080-B"))).status).toBe(503);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  test("finds the exact SKU and returns ordered photo URLs across Shopify pages", async () => {
+    const sku = "TS2080-B";
+    post
+      .mockResolvedValueOnce(graphql({ productVariants: page([variant("TS2080-B-OTHER")], "variants-next") }))
+      .mockResolvedValueOnce(graphql({ productVariants: page([variant(sku), variant(sku)]) }))
+      .mockResolvedValueOnce(graphql({ product: { media: page([{}, image("first.png")], "media-next") } }))
+      .mockResolvedValueOnce(graphql({ product: { media: page([image("last.jpg"), {}, { image: null }]) } }));
+
+    const response = await authorize(requestGallery(sku));
+    expect(response.status).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.body).toEqual({
+      shop: "uk",
+      sku,
+      imagesCount: 2,
+      firstImageUrl: "https://cdn.shopify.com/first.png",
+      lastImageUrl: "https://cdn.shopify.com/last.jpg",
+    });
+    expect(post.mock.calls.map(([, { variables }]) => variables.after)).toEqual([
+      null, "variants-next", null, "media-next",
+    ]);
+    expect(post.mock.calls[0][1].variables.query).toBe('sku:"TS2080-B"');
+    expect(post.mock.calls[2][1].query).toContain("sortKey: POSITION");
+    expect(post.mock.calls[2][1].query).toContain("... on MediaImage");
+
+    expect((await requestGallery(sku)).status).toBe(401);
+    expect((await authorize(requestGallery(sku))).body).toEqual(response.body);
+    expect(post).toHaveBeenCalledTimes(4);
+  });
+
+  test("returns 404 for non-exact results and 409 when multiple products share a SKU", async () => {
+    post
+      .mockResolvedValueOnce(graphql({ productVariants: page([variant("SKU-MISSING-extra")]) }))
+      .mockResolvedValueOnce(graphql({ productVariants: page([variant("SKU-DUPLICATE")], "next") }))
+      .mockResolvedValueOnce(graphql({
+        productVariants: page([variant("SKU-DUPLICATE", "gid://shopify/Product/2")]),
+      }));
+
+    expect((await authorize(requestGallery("SKU-MISSING"))).status).toBe(404);
+    expect((await authorize(requestGallery("SKU-DUPLICATE"))).status).toBe(409);
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  test("retries GraphQL throttling and forwards a longer HTTP Retry-After", async () => {
+    post
+      .mockResolvedValueOnce({ status: 200, data: { errors: [{ extensions: { code: "THROTTLED" } }] } })
+      .mockResolvedValueOnce(graphql({ productVariants: page([variant("SKU-THROTTLED")]) }))
+      .mockRejectedValueOnce({ response: { status: 429, headers: { "retry-after": "9" } } });
+
+    const response = await authorize(requestGallery("SKU-THROTTLED"));
+    expect(response.status).toBe(503);
+    expect(response.headers["retry-after"]).toBe("9");
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+  });
 });
 
 test("creates a DE subscription without a nickname and sends both notifications", async () => {
